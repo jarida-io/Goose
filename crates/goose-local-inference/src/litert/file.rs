@@ -16,6 +16,8 @@ const SECTION_TFLITE_MODEL: u8 = 3;
 /// `VData::StringValue`.
 const VALUE_STRING: u8 = 9;
 const BLOCK: u64 = 4096;
+/// Names and metadata values are short; a longer length is a corrupt file, not a string to buffer.
+const MAX_STRING: usize = 1 << 16;
 
 /// A file's section-level facts.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -48,10 +50,8 @@ impl KvInput {
 
     /// Bytes one cached position costs in this input.
     pub fn bytes_per_position(&self) -> u64 {
-        let elements: i64 = self.shape.iter().product();
-        let per_position = (elements.max(0) as u64)
-            .checked_div(self.positions())
-            .unwrap_or(0);
+        let elements = elements(self.shape.iter().map(|&d| d.max(0)));
+        let per_position = elements.checked_div(self.positions()).unwrap_or(0);
         (per_position as f64 * f64::from(self.bits_per_value) / 8.0).ceil() as u64
     }
 }
@@ -62,7 +62,7 @@ pub(super) fn read(path: &Path) -> Result<LitertlmFile, String> {
         return Err(format!("{} is not a LiteRT-LM file", path.display()));
     }
     let header_end = source.u64(24)?;
-    let header = Fb::new(&mut source, 32, header_end);
+    let header = Fb::new(&mut source, 32, header_end)?;
     let sections = header.sections()?;
 
     let mut file = LitertlmFile::default();
@@ -77,7 +77,7 @@ pub(super) fn read(path: &Path) -> Result<LitertlmFile, String> {
         if component == Component::Decoder {
             file.prefer_activation = section.items.get("prefer_activation_type").cloned();
         }
-        let mut graph = Fb::new(&mut source, section.begin, section.end);
+        let mut graph = Fb::new(&mut source, section.begin, section.end)?;
         let (constants, kv) = graph.tflite(component == Component::Decoder)?;
         for (precision, bytes) in constants {
             file.quantization.add_weights(component, precision, bytes);
@@ -87,6 +87,11 @@ pub(super) fn read(path: &Path) -> Result<LitertlmFile, String> {
         }
     }
     Ok(file)
+}
+
+/// A shape's element count; a product past `u64` saturates rather than wrapping or panicking.
+fn elements(dims: impl Iterator<Item = i64>) -> u64 {
+    dims.fold(1u64, |n, d| n.saturating_mul(d as u64))
 }
 
 /// The component a section's `model_type` stores; `None` for marker sections that hold no
@@ -206,8 +211,11 @@ struct Fb<'a> {
 }
 
 impl<'a> Fb<'a> {
-    fn new(source: &'a mut Source, base: u64, end: u64) -> Self {
-        Self { source, base, end }
+    fn new(source: &'a mut Source, base: u64, end: u64) -> Result<Self, String> {
+        if base > end || end > source.len {
+            return Err(format!("flatbuffer [{base}, {end}) lies outside the file"));
+        }
+        Ok(Self { source, base, end })
     }
 
     fn bytes(&mut self, at: u64, len: usize) -> Result<Vec<u8>, String> {
@@ -249,12 +257,15 @@ impl<'a> Fb<'a> {
     }
 
     fn deref(&mut self, at: u64) -> Result<u64, String> {
-        Ok(at + u64::from(self.u32(at)?))
+        at.checked_add(u64::from(self.u32(at)?))
+            .ok_or_else(|| format!("flatbuffer offset overflows at {at}"))
     }
 
     /// Where field `index` of the table at `table` is stored, `None` when absent.
     fn field(&mut self, table: u64, index: u16) -> Result<Option<u64>, String> {
-        let vtable = (table as i64 - i64::from(self.i32(table)?)) as u64;
+        let vtable = table
+            .checked_add_signed(-i64::from(self.i32(table)?))
+            .ok_or_else(|| format!("flatbuffer vtable out of bounds at {table}"))?;
         let slot = 4 + 2 * u64::from(index);
         if slot >= u64::from(self.u16(vtable)?) {
             return Ok(None);
@@ -273,6 +284,9 @@ impl<'a> Fb<'a> {
     fn string(&mut self, at: u64) -> Result<String, String> {
         let s = self.deref(at)?;
         let len = self.u32(s)? as usize;
+        if len > MAX_STRING {
+            return Err(format!("flatbuffer string of {len} bytes at {s}"));
+        }
         Ok(String::from_utf8_lossy(&self.bytes(s + 4, len)?).into_owned())
     }
 
@@ -280,6 +294,15 @@ impl<'a> Fb<'a> {
     fn vector(&mut self, at: u64, width: u64) -> Result<Vec<u64>, String> {
         let v = self.deref(at)?;
         let n = u64::from(self.u32(v)?);
+        // The count comes from the file: check it fits before allocating for it.
+        if (v + 4)
+            .checked_add(width.saturating_mul(n))
+            .is_none_or(|e| e > self.end - self.base)
+        {
+            return Err(format!(
+                "flatbuffer vector of {n} runs past its buffer at {v}"
+            ));
+        }
         Ok((0..n).map(|i| v + 4 + width * i).collect())
     }
 
@@ -387,7 +410,7 @@ impl<'a> Fb<'a> {
             let Some(precision) = tflite_precision(tensor_type) else {
                 continue;
             };
-            let elements: i64 = shape.iter().map(|&d| d.max(1)).product();
+            let elements = elements(shape.iter().map(|&d| d.max(1)));
             let bytes = (elements as f64 * f64::from(precision.bits_per_value) / 8.0).ceil();
             constants.push((precision, bytes as u64));
         }
@@ -520,6 +543,43 @@ mod tests {
         };
         assert!(!value.is_key());
         assert_eq!(value.bytes_per_position(), 512);
+    }
+
+    fn file_of(bytes: &[u8]) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, bytes).unwrap();
+        file
+    }
+
+    #[test]
+    fn a_header_ending_past_the_file_is_refused() {
+        let mut bytes = MAGIC.to_vec();
+        bytes.resize(24, 0);
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        let file = file_of(&bytes);
+        assert!(read(file.path()).is_err());
+    }
+
+    #[test]
+    fn a_vector_counting_past_its_buffer_is_refused() {
+        let mut bytes = 4u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        let file = file_of(&bytes);
+        let mut source = Source::open(file.path()).unwrap();
+        let mut buf = Fb::new(&mut source, 0, 8).unwrap();
+        assert!(buf.vector(0, 4).is_err());
+    }
+
+    #[test]
+    fn a_shape_too_large_to_count_saturates() {
+        assert_eq!(elements([i64::MAX, i64::MAX].into_iter()), u64::MAX);
+        let kv = KvInput {
+            name: "kv_cache_k_0".to_string(),
+            dtype: Dtype::Int8,
+            bits_per_value: 8.0,
+            shape: vec![i64::MAX, 4, i64::MAX],
+        };
+        kv.bytes_per_position();
     }
 
     /// Reads a real file when `LITERTLM_TEST_FILE` names one, such as LiteRT-LM's
