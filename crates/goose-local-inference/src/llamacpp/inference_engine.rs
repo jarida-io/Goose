@@ -38,6 +38,10 @@ pub(super) const STABLE_HISTORY_KWARGS: &str = r#"{"preserve_thinking":true}"#;
 /// side calls and subagents come within seconds; a cache idle longer belongs to one that is over.
 const CHAT_CACHE_PROTECTED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a chat's cache set aside for another chat waits on disk for its conversation's next
+/// turn. The file holds that conversation, so it is not kept past the length of a long pause.
+const SUSPENDED_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 /// Sliding-window checkpoints kept per retained context, newest last. Each is
 /// the window layers' cells, 16 MiB for Gemma 4 E4B at q8_0 and 768 cells. The
 /// oldest is kept when one is dropped: it is usually the preamble's boundary,
@@ -127,7 +131,7 @@ pub(super) struct GenerationContext<'a> {
     pub helper: bool,
     /// A live turn waits on this helper (`LocalGenerationRequest::prime_waiting`).
     pub prime_waiting: bool,
-    /// The waiting turn's cache, set aside while a helper holds the context.
+    /// A chat's cache set aside while a helper or another conversation holds the context.
     pub suspended: &'a mut Option<SuspendedKv>,
     /// The shape a prefill compile names (`LocalGenerationRequest::compile_prefill`).
     pub compile_prefill: Option<String>,
@@ -614,6 +618,8 @@ fn chat_cache_protected(prompt_is_chat: bool, idle: std::time::Duration) -> bool
 /// turn waits on it. The file holds conversation, so dropping this deletes it.
 pub(super) struct SuspendedKv {
     path: std::path::PathBuf,
+    /// When it was set aside, so it is deleted once [`SUSPENDED_KEPT_FOR`] has passed.
+    since: std::time::Instant,
     tokens: Vec<LlamaToken>,
     media: Vec<MediaRun>,
     layout: Option<MediaLayout>,
@@ -651,9 +657,12 @@ fn suspend_dir() -> std::io::Result<std::path::PathBuf> {
     Ok(dir)
 }
 
-/// Set the retained chat cache aside on disk before a helper takes the context. `None` leaves it
-/// in place, and the helper then evicts it as it would with no turn waiting.
-fn suspend_for_helper(session: &mut Option<SessionKv>) -> Option<SuspendedKv> {
+/// Set the retained chat cache aside on disk before a helper or another chat takes the context.
+/// `None` leaves it in place, and the caller then evicts it as it would anyway.
+fn suspend_chat_cache(
+    session: &mut Option<SessionKv>,
+    taken_by: &'static str,
+) -> Option<SuspendedKv> {
     let kv = session.as_ref()?;
     // One-shot work is never resumed from, so it is not worth a file.
     if kv.one_shot || kv.tokens.len() < REUSE_MIN_TOKENS {
@@ -695,10 +704,12 @@ fn suspend_for_helper(session: &mut Option<SessionKv>) -> Option<SuspendedKv> {
         tokens = tokens.len(),
         bytes,
         elapsed_ms = started.elapsed().as_millis() as u64,
-        "chat cache set aside on disk while a helper holds the context"
+        taken_by,
+        "chat cache set aside on disk while another prompt holds the context"
     );
     Some(SuspendedKv {
         path,
+        since: std::time::Instant::now(),
         tokens,
         media,
         layout,
@@ -718,8 +729,59 @@ fn restrict_to_owner(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Bring a suspended chat cache back for the prompt that continues it, or delete it when this
-/// prompt does not. Either way the file is gone afterwards.
+/// What becomes of a suspended chat cache when a chat prompt arrives.
+#[derive(Debug, PartialEq, Eq)]
+enum SuspendedFate {
+    /// The prompt continues it: load it back.
+    Resume,
+    /// Another conversation's prompt: leave it for its own.
+    Keep,
+    /// It can no longer serve anything, for this reason.
+    Delete(&'static str),
+}
+
+/// `continued` is how much of the suspended cache (`held` tokens) the prompt continues, and
+/// `in_memory` how much of the resident cache it does. Every conversation shares its preamble, so
+/// a prompt resumes the suspended cache only when it carries on most of it, and only when that
+/// serves it better than what is already resident.
+fn suspended_fate(
+    same_context_size: bool,
+    age: std::time::Duration,
+    continued: usize,
+    held: usize,
+    in_memory: usize,
+) -> SuspendedFate {
+    if !same_context_size {
+        SuspendedFate::Delete("the context size changed")
+    } else if age >= SUSPENDED_KEPT_FOR {
+        SuspendedFate::Delete("its conversation did not come back in time")
+    } else if continued >= REUSE_MIN_TOKENS
+        && continued.saturating_mul(2) >= held
+        && continued > in_memory
+    {
+        SuspendedFate::Resume
+    } else {
+        SuspendedFate::Keep
+    }
+}
+
+/// Whether a chat prompt planned as `plan` would throw away most of a retained cache another chat
+/// filled (`cached_tokens` long), which is then worth setting aside first. A cache worth keeping
+/// is one a later turn could not cheaply rebuild: below [`REUSE_MIN_TOKENS`] it is not.
+fn displaces_chat_cache(plan: &PrefillPlan, cached_tokens: usize) -> bool {
+    if cached_tokens < REUSE_MIN_TOKENS * 4 {
+        return false;
+    }
+    match plan {
+        PrefillPlan::CreateContext | PrefillPlan::FullPrefillInPlace => true,
+        PrefillPlan::ReusePrefix(resume) => resume.saturating_mul(2) < cached_tokens,
+        PrefillPlan::SacrificialContext => false,
+    }
+}
+
+/// Bring a suspended chat cache back for the prompt that continues it. One this prompt does not
+/// continue stays on disk for its own conversation's next turn, until [`SUSPENDED_KEPT_FOR`]
+/// passes, the context size changes, or a newer cache is set aside in its place.
 #[allow(clippy::too_many_arguments)]
 fn resume_suspended(
     session: &mut Option<SessionKv>,
@@ -734,14 +796,25 @@ fn resume_suspended(
     let Some(mut held) = suspended.take() else {
         return;
     };
-    if held.n_ctx != n_ctx || common_prefix_len(&held.tokens, prompt) < REUSE_MIN_TOKENS {
-        tracing::info!(
-            target: "giap::kv",
-            event = "discarded",
-            reason = "the next chat prompt does not continue the suspended one",
-            "suspended chat cache deleted"
-        );
-        return;
+    let in_memory = session
+        .as_ref()
+        .map_or(0, |kv| common_prefix_len(&kv.tokens, prompt));
+    match suspended_fate(
+        held.n_ctx == n_ctx,
+        held.since.elapsed(),
+        common_prefix_len(&held.tokens, prompt),
+        held.tokens.len(),
+        in_memory,
+    ) {
+        SuspendedFate::Resume => {}
+        SuspendedFate::Keep => {
+            *suspended = Some(held);
+            return;
+        }
+        SuspendedFate::Delete(reason) => {
+            tracing::info!(target: "giap::kv", event = "discarded", reason, "suspended chat cache deleted");
+            return;
+        }
     }
     let started = std::time::Instant::now();
     // Released first, so two caches are never resident at once.
@@ -1840,17 +1913,22 @@ fn fill_cache(
 
     if helper && prime_waiting {
         if suspended.is_none() {
-            *suspended = suspend_for_helper(session);
+            *suspended = suspend_chat_cache(session, "helper");
         }
     } else if !helper && !one_shot {
         resume_suspended(
             session, suspended, draft, model, backend, settings, prompt, n_ctx,
         );
-    } else if suspended.take().is_some() {
+    } else if suspended
+        .as_ref()
+        .is_some_and(|held| held.since.elapsed() >= SUSPENDED_KEPT_FOR)
+    {
+        // One-shot work and idle helpers leave a suspended chat cache for its conversation.
+        suspended.take();
         tracing::info!(
             target: "giap::kv",
             event = "discarded",
-            reason = "no waiting turn is left to continue it",
+            reason = "its conversation did not come back in time",
             "suspended chat cache deleted"
         );
     }
@@ -1940,7 +2018,20 @@ fn fill_cache(
         retained.protect_from_side_call = one_shot;
         retained
     };
-    let plan = prefill_plan(session.as_ref().map(retained_of), prompt, n_ctx);
+    let mut plan = prefill_plan(session.as_ref().map(retained_of), prompt, n_ctx);
+    // Another conversation (a scheduled prompt, a second chat) would evict this chat's cache:
+    // set it aside, so that conversation's next turn resumes instead of decoding it all again.
+    if !helper
+        && !one_shot
+        && session
+            .as_ref()
+            .is_some_and(|kv| !kv.one_shot && displaces_chat_cache(&plan, kv.tokens.len()))
+    {
+        if let Some(held) = suspend_chat_cache(session, "another_chat") {
+            *suspended = Some(held);
+            plan = PrefillPlan::CreateContext;
+        }
+    }
     tracing::debug!(
         ?plan,
         cached_tokens = session.as_ref().map(|kv| kv.tokens.len()),
@@ -4478,6 +4569,84 @@ pub(super) mod tests {
         );
     }
 
+    /// A second conversation that would take the context sets the first one's cache aside; the
+    /// first one's next turn resumes from the file, and the second one's prompt never does.
+    #[test]
+    #[ignore = "requires a real GGUF on disk; run with --ignored"]
+    fn another_conversation_leaves_a_chats_cache_on_disk_for_its_next_turn() {
+        use llama_cpp_2::model::AddBos;
+
+        let Some(live) = live_engine(8192) else {
+            eprintln!("skipping: no local GGUF found");
+            return;
+        };
+        let backend = shared_backend();
+        let chat = filler(
+            &live.model,
+            "The pond keeps its own notes about the household and answers when asked. ",
+            2500,
+            AddBos::Always,
+        );
+        // Long enough that no throwaway context is planned for it: it would take the context.
+        let scheduled = filler(
+            &live.model,
+            "Every morning at seven the pond reads out the weather and the day's plans. ",
+            2000,
+            AddBos::Always,
+        );
+        let tail = filler(&live.model, " And what about tomorrow? ", 64, AddBos::Never);
+        let continued: Vec<LlamaToken> = chat.iter().chain(&tail).copied().collect();
+
+        let mut session = None;
+        let mut snapshot = None;
+        let mut suspended = None;
+        macro_rules! prefill {
+            ($prompt:expr) => {
+                prefill_prompt(
+                    &mut session,
+                    live.draft.as_ref(),
+                    &mut snapshot,
+                    &live.model_path,
+                    &live.model,
+                    backend,
+                    &live.settings,
+                    $prompt,
+                    live.n_ctx as usize,
+                    false,
+                    false,
+                    false,
+                    &mut suspended,
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+                .expect("prefill")
+                .reused_prefix_tokens
+            };
+        }
+
+        prefill!(&chat);
+        prefill!(&scheduled);
+        let path = suspended
+            .as_ref()
+            .expect("the first conversation's cache must be set aside, not evicted")
+            .path
+            .clone();
+        assert!(path.exists());
+
+        let reused = prefill!(&continued);
+        assert!(
+            suspended.is_none() && !path.exists(),
+            "a resumed turn leaves no file behind"
+        );
+        assert_eq!(
+            reused,
+            chat.len(),
+            "the first conversation's next turn must reuse its whole cache, not rebuild it"
+        );
+    }
+
     /// Two compile calls of one shape build its missing snapshot, leave a good one untouched and
     /// rebuild one whose bytes changed; a second shape opening the same way keeps its own beside it,
     /// and a real turn of either restores its whole preamble.
@@ -4807,7 +4976,8 @@ pub(super) mod tests {
 
             let helper_seed_ms = helper_in(&mut session, &mut slot);
             let t = Instant::now();
-            session = None;
+            // Released before the resume context exists: two do not fit the device.
+            drop(session.take());
             let mut kv =
                 SessionKv::create(&model, draft.as_ref(), backend, n_ctx, &settings).expect("ctx");
             let (tokens, _) = kv
@@ -5285,6 +5455,67 @@ pub(super) mod tests {
         assert_eq!(
             prefill_plan(Some(idle), &new_conversation, 16_384),
             PrefillPlan::FullPrefillInPlace
+        );
+    }
+
+    #[test]
+    fn another_conversation_sets_an_idle_chat_cache_aside_rather_than_evicting_it() {
+        // 19:00 on the Orin: a scheduled prompt after a chat idle past the protection, planned
+        // to take the context whole; and one that would keep only the shared preamble.
+        assert!(displaces_chat_cache(
+            &PrefillPlan::FullPrefillInPlace,
+            8_476
+        ));
+        assert!(displaces_chat_cache(&PrefillPlan::CreateContext, 8_476));
+        assert!(displaces_chat_cache(
+            &PrefillPlan::ReusePrefix(1_558),
+            8_476
+        ));
+        assert!(
+            !displaces_chat_cache(&PrefillPlan::ReusePrefix(8_000), 8_476),
+            "a prompt that carries on most of the cache is that conversation's own turn"
+        );
+        assert!(
+            !displaces_chat_cache(&PrefillPlan::SacrificialContext, 8_476),
+            "a throwaway context already leaves the cache where it is"
+        );
+        assert!(
+            !displaces_chat_cache(&PrefillPlan::FullPrefillInPlace, 900),
+            "a cache that short is cheaper to decode again than to write out"
+        );
+    }
+
+    #[test]
+    fn a_suspended_chat_cache_waits_for_its_own_conversation() {
+        let fresh = std::time::Duration::from_secs(5);
+        // Its conversation's next turn carries on nearly all of it.
+        assert_eq!(
+            suspended_fate(true, fresh, 8_400, 8_476, 1_558),
+            SuspendedFate::Resume
+        );
+        // A scheduled prompt shares only the preamble: it is kept for its own conversation.
+        assert_eq!(
+            suspended_fate(true, fresh, 1_558, 8_476, 0),
+            SuspendedFate::Keep
+        );
+        // Nothing shared at all.
+        assert_eq!(
+            suspended_fate(true, fresh, 0, 8_476, 0),
+            SuspendedFate::Keep
+        );
+        // What is resident already serves the prompt as well: no stale cache replaces it.
+        assert_eq!(
+            suspended_fate(true, fresh, 8_400, 8_476, 9_000),
+            SuspendedFate::Keep
+        );
+        assert_eq!(
+            suspended_fate(true, SUSPENDED_KEPT_FOR, 8_400, 8_476, 0),
+            SuspendedFate::Delete("its conversation did not come back in time"),
+            "the file holds a conversation; it does not outlive a long pause"
+        );
+        assert_eq!(
+            suspended_fate(false, fresh, 8_400, 8_476, 0),
+            SuspendedFate::Delete("the context size changed")
         );
     }
 
